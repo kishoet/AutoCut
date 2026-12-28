@@ -1,4 +1,7 @@
+### `web_ui.py`
+import io
 import os
+import zipfile
 import tempfile
 import importlib
 import streamlit as st
@@ -9,27 +12,119 @@ importlib.reload(silence_cutter)
 
 _config.set_option("server.maxUploadSize", 10240)
 
-st.set_page_config(page_title="AutoCut Web UI", page_icon="✂️", layout="centered")
+st.set_page_config(page_title="AutoCut", page_icon="✂️", layout="centered")
 
-st.title("✂️ AutoCut — Audio & Video Silence Remover")
-st.caption("Upload a file (up to 10 GB) or paste a local file path for instant zero-copy processing.")
+st.title("✂️ AutoCut — Batch Audio & Video Silence Remover")
+st.caption("Upload multiple files or paste local file/folder paths for batch processing.")
 
-tab_upload, tab_path = st.tabs(["📁 Drag & Drop Upload (Up to 10 GB)", "⚡ Local File Path (Instant / Any Size)"])
+ALLOWED_TYPES = ["mp4", "mov", "mkv", "wav", "m4a", "mp3", "aac"]
+MAX_PREVIEW_BYTES = 500 * 1024 * 1024
 
-uploaded_file = None
-local_path = ""
 
-with tab_upload:
-    uploaded_file = st.file_uploader(
-        "Upload Media File",
-        type=["mp4", "mov", "mkv", "wav", "m4a", "mp3", "aac"],
+def resolve_local_inputs(raw_text: str, recursive: bool = False):
+    lines = [line.strip().strip("'\"") for line in raw_text.splitlines() if line.strip()]
+    resolved = []
+    missing = []
+
+    for entry in lines:
+        if os.path.isdir(entry):
+            if recursive:
+                for root, _, files in os.walk(entry):
+                    for fn in sorted(files):
+                        ext = os.path.splitext(fn)[1].lower()
+                        if ext in silence_cutter.MEDIA_EXTENSIONS and "_autocut" not in fn:
+                            resolved.append(os.path.join(root, fn))
+            else:
+                for fn in sorted(os.listdir(entry)):
+                    full = os.path.join(entry, fn)
+                    ext = os.path.splitext(fn)[1].lower()
+                    if os.path.isfile(full) and ext in silence_cutter.MEDIA_EXTENSIONS and "_autocut" not in fn:
+                        resolved.append(full)
+        elif os.path.isfile(entry):
+            resolved.append(entry)
+        else:
+            missing.append(entry)
+
+    seen = set()
+    unique = []
+    for p in resolved:
+        ap = os.path.abspath(p)
+        if ap not in seen:
+            seen.add(ap)
+            unique.append(ap)
+    return unique, missing
+
+
+def render_file_preview(item: dict):
+    if item.get("status") != "ok":
+        st.caption(item.get("error") or "No preview available.")
+        return
+
+    out_path = item.get("output_path") or ""
+    ext = os.path.splitext(out_path)[1].lower()
+    if ext == ".xml":
+        st.caption(f"Premiere Pro XML generated: `{out_path}`")
+        return
+
+    data = item.get("preview_bytes")
+    if data is None:
+        if not out_path or not os.path.exists(out_path):
+            st.caption("No preview available (temp file expired; re-run or enable ZIP).")
+            return
+        size = os.path.getsize(out_path)
+        if size > MAX_PREVIEW_BYTES:
+            st.caption(f"Skipped inline preview ({size / (1024**3):.2f} GB > 500 MB). File saved at: `{out_path}`")
+            return
+        with open(out_path, "rb") as f:
+            data = f.read()
+
+    if item.get("has_video"):
+        st.video(data)
+    else:
+        st.audio(data, format="audio/wav" if ext == ".wav" else None)
+
+    out_name = os.path.basename(out_path) or f"{os.path.splitext(item['file'])[0]}_autocut.wav"
+    mime = "video/mp4" if item.get("has_video") else "audio/wav"
+    st.download_button(
+        label=f"⬇️ Download {out_name}",
+        data=data,
+        file_name=out_name,
+        mime=mime,
+        key=f"dl_{item['file']}_{abs(hash(out_path))}",
+        use_container_width=True,
     )
 
+
+tab_upload, tab_path = st.tabs([
+    "📁 Drag & Drop Multiple Files",
+    "⚡ Local File / Folder Paths (Instant / Any Size)",
+])
+
+uploaded_files = []
+local_text = ""
+recursive_scan = False
+local_subfolder = "autocut_output"
+
+with tab_upload:
+    uploaded_files = st.file_uploader(
+        "Upload Media Files",
+        type=ALLOWED_TYPES,
+        accept_multiple_files=True,
+    )
+    if uploaded_files:
+        st.caption(f"{len(uploaded_files)} file(s) queued for upload.")
+
 with tab_path:
-    local_path = st.text_input(
-        "Paste or drag your file path here:",
-        placeholder="/Users/kishore/Movies/recording.mp4",
-    ).strip().strip("'\"")
+    local_text = st.text_area(
+        "Paste file paths (one per line) or a folder path:",
+        placeholder="/Users/kishore/Movies/MatchDay\n# or:\n/Users/kishore/Movies/clip1.mp4\n/Users/kishore/Movies/clip2.mp4",
+        height=110,
+    )
+    recursive_scan = st.checkbox("Scan subfolders recursively", value=False)
+    local_subfolder = st.text_input(
+        "Output subfolder name (leave blank to save next to each file)",
+        value="autocut_output",
+    ).strip()
 
 st.subheader("Cut Settings")
 
@@ -49,36 +144,17 @@ elif preset == "Noisy Room":
 
 col1, col2 = st.columns(2)
 with col1:
-    db = st.slider(
-        "Silence Threshold (dB)",
-        min_value=-60.0,
-        max_value=-10.0,
-        value=default_db,
-        step=0.5,
-        help="Higher (closer to -10 dB) cuts more aggressively.",
-    )
-    pad = st.slider(
-        "Speech Padding (seconds)",
-        min_value=0.0,
-        max_value=0.5,
-        value=default_pad,
-        step=0.01,
-        help="Buffer kept before and after speech so words don't sound clipped.",
-    )
-
+    db = st.slider("Silence Threshold (dB)", -60.0, -10.0, default_db, 0.5)
+    pad = st.slider("Speech Padding (seconds)", 0.0, 0.5, default_pad, 0.01)
 with col2:
-    min_silence = st.slider(
-        "Min Silence Duration (seconds)",
-        min_value=0.05,
-        max_value=2.0,
-        value=default_sil,
-        step=0.05,
-        help="Pauses shorter than this are left alone.",
-    )
-    mode = st.selectbox(
-        "Output Mode",
-        ["Direct Render (.mp4 / .wav)", "Premiere Pro Timeline (.xml)"],
-    )
+    min_silence = st.slider("Min Silence Duration (seconds)", 0.05, 2.0, default_sil, 0.05)
+    mode = st.selectbox("Output Mode", ["Direct Render (.mp4 / .wav)", "Premiere Pro Timeline (.xml)"])
+
+opt1, opt2 = st.columns(2)
+with opt1:
+    continue_on_error = st.checkbox("Continue batch if a file fails", value=True)
+with opt2:
+    create_zip_for_local = st.checkbox("Build ZIP for local batch", value=False)
 
 normalize_audio = st.checkbox(
     "🔊 Auto-Boost Low Audio (Clarity Normalization)",
@@ -97,82 +173,134 @@ if normalize_audio:
         help="-14 LUFS is standard YouTube loudness. Move right (-12 to -10 LUFS) for extra punchy volume.",
     )
 
-has_input = (uploaded_file is not None) or bool(local_path)
+has_uploads = bool(uploaded_files)
+has_local = bool(local_text.strip())
 
-if has_input:
-    if st.button("Run AutoCut", type="primary", use_container_width=True):
-        if local_path and not os.path.exists(local_path):
-            st.error(f"File not found: `{local_path}`")
-        else:
-            with st.spinner("Analyzing audio and generating cuts..."):
-                with tempfile.TemporaryDirectory() as tmpdir:
-                    if local_path:
-                        input_path = local_path
-                        orig_name = os.path.basename(local_path)
-                        out_dir = os.path.dirname(local_path)
-                    else:
-                        orig_name = uploaded_file.name
-                        input_path = os.path.join(tmpdir, orig_name)
-                        out_dir = tmpdir
-                        with open(input_path, "wb") as f:
-                            f.write(uploaded_file.getbuffer())
+if (has_uploads or has_local) and st.button("Run Batch AutoCut", type="primary", use_container_width=True):
+    progress_bar = st.progress(0.0)
+    status_text = st.empty()
 
-                    base_name, ext = os.path.splitext(orig_name)
-                    orig_duration, _, _, has_video = silence_cutter.get_media_info(input_path)
-                    segments = silence_cutter.detect_active_segments(input_path, db, min_silence, pad)
+    def on_progress(done, total, current_name):
+        pct = (done / total) if total else 1.0
+        progress_bar.progress(min(max(pct, 0.0), 1.0))
+        status_text.text(f"Processing ({done}/{total}): {current_name}")
 
-                    if not segments:
-                        st.error("No speech detected! Try lowering the Silence Threshold (e.g., -40 dB).")
-                    else:
-                        new_duration = sum(end - start for start, end in segments)
-                        saved_sec = max(0.0, orig_duration - new_duration)
+    results = []
+    zip_buffer = io.BytesIO()
 
-                        m1, m2, m3 = st.columns(3)
-                        m1.metric("Original Length", f"{orig_duration:.1f}s")
-                        m2.metric("New Length", f"{new_duration:.1f}s")
-                        m3.metric("Silence Removed", f"{saved_sec:.1f}s ({len(segments)} cuts)")
+    if has_local:
+        paths, missing = resolve_local_inputs(local_text, recursive=recursive_scan)
+        for m in missing:
+            results.append({
+                "file": m,
+                "status": "error",
+                "has_video": False,
+                "orig_s": 0.0,
+                "new_s": 0.0,
+                "saved_s": 0.0,
+                "cuts": 0,
+                "output_path": None,
+                "error": "Path not found",
+            })
 
-                        if "Premiere Pro" in mode:
-                            out_filename = f"{base_name}_autocut.xml"
-                            out_path = os.path.join(out_dir, out_filename)
-                            silence_cutter.export_premiere_xml(input_path, segments, out_path)
-                            if local_path:
-                                st.success(f"Saved directly next to your original file: `{out_path}`")
-                            with open(out_path, "rb") as f:
-                                st.download_button(
-                                    label="⬇️ Download Premiere Pro XML",
-                                    data=f.read(),
-                                    file_name=out_filename,
-                                    mime="application/xml",
-                                    use_container_width=True,
-                                )
+        if paths:
+            for src_path in paths:
+                parent_dir = os.path.dirname(src_path)
+                out_dir = os.path.join(parent_dir, local_subfolder) if local_subfolder else parent_dir
+                res = silence_cutter.batch_process(
+                    [src_path],
+                    output_dir=out_dir,
+                    noise_db=db,
+                    min_silence=min_silence,
+                    pad=pad,
+                    mode=mode,
+                    normalize_audio=normalize_audio,
+                    target_lufs=target_lufs,
+                    continue_on_error=continue_on_error,
+                    progress_callback=lambda d, t, name: on_progress(
+                        len(results), len(paths) + len(missing), name
+                    ),
+                )
+                results.extend(res)
+
+            if create_zip_for_local:
+                with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zf:
+                    for r in results:
+                        if r["status"] == "ok" and r["output_path"] and os.path.exists(r["output_path"]):
+                            zf.write(r["output_path"], arcname=os.path.basename(r["output_path"]))
+            progress_bar.progress(1.0)
+            status_text.text("Batch complete.")
+    else:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            in_dir = os.path.join(tmpdir, "input")
+            out_dir = os.path.join(tmpdir, "output")
+            os.makedirs(in_dir, exist_ok=True)
+            os.makedirs(out_dir, exist_ok=True)
+
+            staged_paths = []
+            for uf in uploaded_files:
+                dst = os.path.join(in_dir, uf.name)
+                with open(dst, "wb") as f:
+                    f.write(uf.getbuffer())
+                staged_paths.append(dst)
+
+            results = silence_cutter.batch_process(
+                staged_paths,
+                output_dir=out_dir,
+                noise_db=db,
+                min_silence=min_silence,
+                pad=pad,
+                mode=mode,
+                normalize_audio=normalize_audio,
+                target_lufs=target_lufs,
+                continue_on_error=continue_on_error,
+                progress_callback=on_progress,
+            )
+
+            with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zf:
+                for r in results:
+                    out_p = r.get("output_path")
+                    if r["status"] == "ok" and out_p and os.path.exists(out_p):
+                        size = os.path.getsize(out_p)
+                        if size <= MAX_PREVIEW_BYTES:
+                            with open(out_p, "rb") as f:
+                                data = f.read()
+                            r["preview_bytes"] = data
+                            zf.writestr(os.path.basename(out_p), data)
                         else:
-                            out_ext = ext if has_video else ".wav"
-                            out_filename = f"{base_name}_autocut{out_ext}"
-                            out_path = os.path.join(out_dir, out_filename)
-                            silence_cutter.render_direct(
-                                input_path, segments, out_path, has_video,
-                                normalize_audio=normalize_audio,
-                                target_lufs=target_lufs,
-                            )
+                            zf.write(out_p, arcname=os.path.basename(out_p))
 
-                            if local_path:
-                                st.success(f"Saved directly next to your original file: `{out_path}`")
+    st.session_state["batch_results"] = results
+    st.session_state["batch_zip"] = zip_buffer.getvalue()
 
-                            with open(out_path, "rb") as f:
-                                file_bytes = f.read()
+if "batch_results" in st.session_state:
+    results = st.session_state["batch_results"]
+    zip_bytes = st.session_state.get("batch_zip", b"")
 
-                            if len(file_bytes) < 500 * 1024 * 1024:
-                                st.subheader("Preview")
-                                if has_video:
-                                    st.video(file_bytes)
-                                else:
-                                    st.audio(file_bytes, format="audio/wav")
+    ok_rows = [r for r in results if r["status"] == "ok"]
+    total_orig = sum(r["orig_s"] for r in ok_rows)
+    total_saved = sum(r["saved_s"] for r in ok_rows)
 
-                            st.download_button(
-                                label=f"⬇️ Download {out_filename}",
-                                data=file_bytes,
-                                file_name=out_filename,
-                                mime="video/mp4" if has_video else "audio/wav",
-                                use_container_width=True,
-                            )
+    m1, m2, m3 = st.columns(3)
+    m1.metric("Succeeded", f"{len(ok_rows)} / {len(results)}")
+    m2.metric("Total Original", f"{total_orig:.1f}s")
+    m3.metric("Total Silence Cut", f"{total_saved:.1f}s")
+
+    st.subheader("Previews")
+    for idx, r in enumerate(results):
+        label = (
+            f"{r['file']} — {r['orig_s']:.1f}s → {r['new_s']:.1f}s ({r['cuts']} cuts)"
+            if r["status"] == "ok"
+            else f"{r['file']} — {r['status']}"
+        )
+        with st.expander(label, expanded=(len(results) <= 3 and idx == 0)):
+            render_file_preview(r)
+
+    if zip_bytes:
+        st.download_button(
+            label="⬇️ Download All Outputs (.zip)",
+            data=zip_bytes,
+            file_name="autocut_batch.zip",
+            mime="application/zip",
+            use_container_width=True,
+        )

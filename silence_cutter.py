@@ -4,6 +4,9 @@ import os
 import xml.etree.ElementTree as ET
 from xml.dom import minidom
 
+MEDIA_EXTENSIONS = {".mp4", ".mov", ".mkv", ".wav", ".m4a", ".mp3", ".aac"}
+
+
 def get_media_info(media_path):
     cmd = [
         "ffprobe", "-v", "error",
@@ -11,7 +14,7 @@ def get_media_info(media_path):
         "-of", "default=noprint_wrappers=1", media_path
     ]
     output = subprocess.check_output(cmd, text=True)
-    
+
     duration = 0.0
     fps = 30.0
     has_video = False
@@ -37,16 +40,17 @@ def get_media_info(media_path):
 
     return duration, fps, is_ntsc, has_video
 
+
 def detect_active_segments(media_path, noise_db=-35, min_silence=0.4, pad=0.15):
     duration, _, _, _ = get_media_info(media_path)
-    
+
     cmd = [
         "ffmpeg", "-i", media_path,
         "-af", f"silencedetect=noise={noise_db}dB:d={min_silence}",
         "-f", "null", "-"
     ]
     result = subprocess.run(cmd, stderr=subprocess.PIPE, text=True)
-    
+
     silence_starts = [float(x) for x in re.findall(r"silence_start: ([0-9.]+)", result.stderr)]
     silence_ends = [float(x) for x in re.findall(r"silence_end: ([0-9.]+)", result.stderr)]
 
@@ -77,6 +81,7 @@ def detect_active_segments(media_path, noise_db=-35, min_silence=0.4, pad=0.15):
             merged.append((start, end))
 
     return merged
+
 
 def export_premiere_xml(media_path, segments, output_xml):
     _, fps, is_ntsc, has_video = get_media_info(media_path)
@@ -141,7 +146,11 @@ def export_premiere_xml(media_path, segments, output_xml):
     with open(output_xml, "w", encoding="utf-8") as f:
         f.write(pretty)
 
+
 def render_direct(media_path, segments, output_file, has_video, normalize_audio=True, target_lufs=-14.0):
+    if not segments:
+        raise ValueError("No active segments to render.")
+
     filters = []
     concat_inputs = ""
 
@@ -169,3 +178,117 @@ def render_direct(media_path, segments, output_file, has_video, normalize_audio=
     cmd.append(output_file)
 
     subprocess.run(cmd, check=True)
+
+
+def process_file(
+    input_path,
+    output_dir=None,
+    noise_db=-28.0,
+    min_silence=0.25,
+    pad=0.08,
+    mode="Direct Render (.mp4 / .wav)",
+    normalize_audio=True,
+    target_lufs=-14.0,
+):
+    orig_name = os.path.basename(input_path)
+    base_name, ext = os.path.splitext(orig_name)
+    out_dir = output_dir or os.path.dirname(os.path.abspath(input_path))
+    os.makedirs(out_dir, exist_ok=True)
+
+    orig_duration, _, _, has_video = get_media_info(input_path)
+    segments = detect_active_segments(input_path, noise_db, min_silence, pad)
+
+    if not segments:
+        return {
+            "file": orig_name,
+            "status": "skipped",
+            "has_video": has_video,
+            "orig_s": orig_duration,
+            "new_s": 0.0,
+            "saved_s": 0.0,
+            "cuts": 0,
+            "output_path": None,
+            "error": "No speech detected",
+        }
+
+    new_duration = sum(end - start for start, end in segments)
+    saved_sec = max(0.0, orig_duration - new_duration)
+
+    if "Premiere Pro" in mode:
+        out_path = os.path.join(out_dir, f"{base_name}_autocut.xml")
+        export_premiere_xml(input_path, segments, out_path)
+    else:
+        out_ext = ext.lower() if has_video else ".wav"
+        out_path = os.path.join(out_dir, f"{base_name}_autocut{out_ext}")
+        render_direct(
+            input_path,
+            segments,
+            out_path,
+            has_video,
+            normalize_audio=normalize_audio,
+            target_lufs=target_lufs,
+        )
+
+    return {
+        "file": orig_name,
+        "status": "ok",
+        "has_video": has_video,
+        "orig_s": orig_duration,
+        "new_s": new_duration,
+        "saved_s": saved_sec,
+        "cuts": len(segments),
+        "output_path": out_path,
+        "error": None,
+    }
+
+
+def batch_process(
+    input_paths,
+    output_dir=None,
+    noise_db=-28.0,
+    min_silence=0.25,
+    pad=0.08,
+    mode="Direct Render (.mp4 / .wav)",
+    normalize_audio=True,
+    target_lufs=-14.0,
+    continue_on_error=True,
+    progress_callback=None,
+):
+    results = []
+    total = len(input_paths)
+
+    for idx, path in enumerate(input_paths):
+        if progress_callback:
+            progress_callback(idx, total, os.path.basename(path))
+        try:
+            res = process_file(
+                path,
+                output_dir=output_dir,
+                noise_db=noise_db,
+                min_silence=min_silence,
+                pad=pad,
+                mode=mode,
+                normalize_audio=normalize_audio,
+                target_lufs=target_lufs,
+            )
+        except Exception as exc:
+            res = {
+                "file": os.path.basename(path),
+                "status": "error",
+                "has_video": False,
+                "orig_s": 0.0,
+                "new_s": 0.0,
+                "saved_s": 0.0,
+                "cuts": 0,
+                "output_path": None,
+                "error": str(exc),
+            }
+            results.append(res)
+            if not continue_on_error:
+                break
+            continue
+        results.append(res)
+
+    if progress_callback:
+        progress_callback(total, total, "Done")
+    return results
