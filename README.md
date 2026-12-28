@@ -1,31 +1,21 @@
 # ✂️ AutoCut — Audio & Video Silence Remover
 
-A fast, FFmpeg-powered Web UI built with **Streamlit** that automatically detects and removes silent pauses from video and audio recordings—with built-in clarity loudness normalization (`LUFS`) and direct **Premiere Pro `.xml`** timeline export.
+[![Open in Streamlit](https://streamlit.io)](https://kishoet-autocut.streamlit.app/)
 
-## Features
-- **Instant Silence Removal:** Automatically detects pauses using `ffmpeg silencedetect` with customizable threshold (`dB`), minimum silence duration, and speech padding.
-- **Presets Included:** One-click presets for *Tight YouTube Cuts*, *Natural Voiceover*, and *Noisy Room*.
-- **Auto-Boost Low Audio:** Normalizes quiet recordings to `-14 LUFS` (adjustable from `-22` to `-9 LUFS`) with a `-1.5 dBTP` true-peak limiter so speech gets louder without clipping.
-- **Dual Output Modes:**
-  - **Direct Render (`.mp4` / `.wav`):** Trims, stitches, and exports ready-to-upload media.
-  - **Premiere Pro Timeline (`.xml`):** Generates a frame-accurate sequence XML for non-destructive editing in Adobe Premiere Pro.
-- **Large File Support:** Supports drag-and-drop uploads up to 10 GB locally, plus a zero-copy **Local File Path** tab for instant processing on macOS.
+🚀 **Live App:** [https://kishoet-autocut.streamlit.app/](https://kishoet-autocut.streamlit.app/)
 
-## Local Setup (macOS / Linux)
+An FFmpeg-powered Streamlit web app that removes silent pauses from video and audio files, levels low speech (`LUFS`), and exports Premiere Pro `.xml` timelines.
 
-1. **Install FFmpeg & Python:**
-   ```bash
-   brew install ffmpeg python
-   ```
+## Key Features
+- **Silence Removal:** Cuts pauses using FFmpeg with adjustable threshold (`dB`), minimum duration, and speech padding.
+- **Quick Presets:** Includes *Tight YouTube Cuts*, *Natural Voiceover*, and *Noisy Room*.
+- **Loudness Boost:** Normalizes quiet audio (`-22` to `-9 LUFS`) without clipping.
+- **Output Modes:** Export ready-to-use `.mp4`/`.wav` files or Premiere Pro `.xml` timelines.
 
-2. **Create a virtual environment & install Streamlit:**
-   ```bash
-   python3 -m venv venv
-   source venv/bin/activate
-   pip install -r requirements.txt
-   ```
-
-3. **Run the Web UI:**
-   ```bash
-   streamlit run web_ui.py
-   ```
+## Run Locally (macOS)
+```bash
+brew install ffmpeg python
+python3 -m venv venv && source venv/bin/activate
+pip install -r requirements.txt
+streamlit run web_ui.py
+```
