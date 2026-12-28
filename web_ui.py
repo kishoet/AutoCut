@@ -1,4 +1,3 @@
-### `web_ui.py`
 import io
 import os
 import zipfile
@@ -12,7 +11,7 @@ importlib.reload(silence_cutter)
 
 _config.set_option("server.maxUploadSize", 10240)
 
-st.set_page_config(page_title="AutoCut", page_icon="✂️", layout="centered")
+st.set_page_config(page_title="AutoCut Web UI", page_icon="✂️", layout="centered")
 
 st.title("✂️ AutoCut — Batch Audio & Video Silence Remover")
 st.caption("Upload multiple files or paste local file/folder paths for batch processing.")
@@ -176,7 +175,14 @@ if normalize_audio:
 has_uploads = bool(uploaded_files)
 has_local = bool(local_text.strip())
 
-if (has_uploads or has_local) and st.button("Run Batch AutoCut", type="primary", use_container_width=True):
+run_clicked = st.button(
+    "Run Batch AutoCut",
+    type="primary",
+    use_container_width=True,
+    disabled=not (has_uploads or has_local),
+)
+
+if run_clicked:
     progress_bar = st.progress(0.0)
     status_text = st.empty()
 
